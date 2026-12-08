@@ -1,19 +1,23 @@
 sequenceDiagram
 participant H as Hive
-participant S as TColumnShard
 participant C as TMoveDataCoordinator
 participant W as TMoveDataScan
-H->>S: TEvMoveData(Groups)
-S->>C: AcceptRequest
-Note over S,C: Координатор работает в mailbox шарда
-S->>S: StartMoveDataVacuumFromOwner()<br/>при открытии сессии
-C->>W: Запустить сканирование в отдельном mailbox
+participant S as TColumnShard
+H->>S: TEvMoveData
+S->>C: AcceptRequest(sender, groups)
+C->>C: Взять первый запрос после загрузки порций
+C->>S: StartMoveDataVacuumFromOwner()
+opt Есть целевые группы и порции для сканирования
+C->>W: Запустить сканер в отдельном mailbox
 W-->>S: TEvBatch
 S->>C: OnBatch
-C->>C: Поставить целевые порции в очередь
-C->>S: StartTtl(MoveDataOnly) через индекс
-S-->>C: TTxWriteIndex::Complete → RequestStep
-Note over S,C: Перезапись фиксирует метаданные и remove snapshot
-S-->>C: OnVacuumCompleted (независимо от перезаписи)
-Note over C: Vacuum завершён, сканирование и очереди пусты,<br/>целевых shared/borrowed ссылок нет
-C-->>H: TEvMoveDataResponse(Success) всем подписчикам
+C->>S: StartTtlChanges для найденных порций
+S-->>C: OnChangesFinished для TTL и cleanup
+end
+Note over C,S: Vacuum завершается независимо от перезаписи.<br/>Перед проверкой GC все порции обработаны,<br/>vacuum завершён, целевых shared-ссылок нет.
+opt Есть ожидающие удаления блобы или уже идёт GC
+S-->>C: OnGCTaskFinished
+C->>C: Сверить оставшиеся ID с очередью удаления
+end
+C-->>H: Success отправителю текущего запроса
+C->>C: Взять следующий запрос из FIFO

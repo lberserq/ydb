@@ -3,11 +3,12 @@ participant W as TMoveDataScan
 participant K as Кеш метаданных порций
 participant S as TColumnShard
 Note over W: Снимок ID committed и inserted порций с данными в BlobStorage
+W->>W: Пропустить истёкшие weak_ptr
 W->>K: AskObjects(MOVE_DATA, addresses)
 Note over W: До 1024 порций в батче, мягкий лимит памяти
 K-->>W: TEvAccessorsReady через callback
-W->>W: Сверить GetDsGroup() у блобов с целевыми группами
-W-->>S: TEvBatch(Matches, Missing, Rejected)
+W->>W: HasBlobInGroups по загруженному accessor
+W-->>S: TEvBatch(Matches, Missing, Expired, Rejected)
 S-->>W: TEvContinue(Retry)
 alt Остались новые ID
 W->>W: Запросить следующий батч

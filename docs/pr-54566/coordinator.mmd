@@ -1,19 +1,21 @@
 sequenceDiagram
-participant S as TColumnShard
+participant X as TTxWriteIndex
+participant E as TColumnEngineForLogs
 participant C as TMoveDataCoordinator
-participant W as TMoveDataScan
-participant G as TGranuleMeta
-S->>C: AcceptRequest(sender, groups)
-C->>C: Добавить подписчика и объединить группы
-opt Добавились целевые группы
-C->>C: Дождаться загрузки порций
-C->>W: Остановить предыдущий скан, если он активен
-C->>C: Сбросить очереди и собрать ID порций без remove snapshot
-C->>W: Запустить новый скан, если есть кандидаты
+C->>E: SetOnChangesFinished при запуске сканирования
+Note over X: Complete вызывает OnCompleteTxAfterAction.<br/>Теперь удаления видны в памяти менеджера блобов.
+opt Изменение завершилось успешно
+X->>E: OnChangesFinished(changes, ctx)
+E->>C: OnChangesFinished(changes, ctx)
+alt TTL
+C->>C: Для своих ID из PortionsToRemove<br/>перенести запись из Portions в WaitingForCleanup
+C->>C: RequestStep — поставить TEvPoke
+else Cleanup
+C->>C: Для ID из PortionsToDrop<br/>очистить Portions и WaitingForCleanup
+opt Сканирование завершено и оба набора пусты
+C->>C: RunMigrationStep прямо в обработчике
+C->>E: Снять подписку
+C->>C: Проверить vacuum и shared-ссылки,<br/>затем перейти к проверке удалений
 end
-S->>C: OnBatch от текущего сканера
-Note over C: Игнорировать устаревший ответ при смене сканера или групп
-C->>G: AddMoveDataCandidate для живых совпадений
-C-->>W: TEvContinue со списком живых порций без accessor
-C->>C: Обновить Pending и проверить условия завершения
-Note over S,C: Завершение vacuum и записи индекса ставит TEvPoke.<br/>TEvWakeup повторяет проверку через 5 с.
+end
+end

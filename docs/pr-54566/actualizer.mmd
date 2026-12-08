@@ -1,17 +1,17 @@
 sequenceDiagram
-participant I as TGranuleActualizationIndex
+participant C as TMoveDataCoordinator
 participant A as TMoveDataActualizer
 participant T as TTieringProcessContext
-I->>A: AddCandidate для порции из целевой группы
-A->>A: Ready для committed, иначе Uncommitted
-I->>A: UpdatePortionStates
-Note over A: Запись прошлой генерации продолжает обычный commit/abort.<br/>После commit порция становится Ready.<br/>Remove snapshot или отсутствие ID в обеих картах → Finished.
-I->>A: ExtractTasks → DoExtractTasks
-A->>T: AddPortion с SetForcedMove()
-alt SUCCESS
-A->>A: RewriteStarted
-else PORTION_LOCKED
-A->>A: Оставить в очереди и перейти к следующей порции
-else TASK_LIMIT_EXCEEDED
-A->>A: Прервать текущий обход
+C->>A: BuildTasks для порций из NextBatch
+loop По порциям батча
+A->>A: Сохранить схему и tier порции<br/>и выставить SetForcedMove()
+A->>T: AddPortion с нулевой задержкой
+alt Достигнут лимит задач
+A->>A: Закончить подбор
+else Порция заблокирована
+A->>A: Перейти к следующей порции
 end
+end
+A->>T: GetTasks()
+A-->>C: Список TTTLColumnEngineChanges
+Note over C: Непустой список передаётся в StartTtlChanges.
