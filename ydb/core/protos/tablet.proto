@@ -143,9 +143,23 @@ message TEvReadLocalBaseResult {
     optional bytes Scheme = 5;
 }
 
+message TReadyFollower {
+    // Set by the leader. In a message from a follower its actor ID is the sender.
+    optional NActorsProto.TActorId ActorId = 1;
+    optional NActorsProto.TActorId UserActorId = 2;
+    optional uint32 FollowerId = 3;
+}
+
 message TEvFollowerAttach {
     optional fixed64 TabletId = 1;
     optional uint32 FollowerAttempt = 2;
+    optional TReadyFollower ReadyFollower = 3;
+}
+
+message TEvFollowerReady {
+    optional fixed64 TabletId = 1;
+    optional uint32 FollowerAttempt = 2;
+    optional TReadyFollower ReadyFollower = 3;
 }
 
 message TEvFollowerUpdate {
@@ -255,6 +269,10 @@ message TMetrics {
     optional uint64 ReadIops = 12;
     optional uint64 WriteIops = 13;
     repeated TNamedResource NamedResources = 14;
+    // Owner-only report; Memory remains the legacy Hive placement estimate.
+    optional uint64 MemoryDemand = 15;
+    optional uint64 MemoryReclaimable = 16;
+    optional uint64 TabletMemoryUsed = 17;
 }
 
 message TEvTabletStop {
@@ -282,6 +300,7 @@ message TEvLeaseDropped {
 message TEvTabletStateSubscribe {
     optional fixed64 TabletId = 1;
     optional uint64 SeqNo = 2;
+    optional bool WatchFollowers = 3;
 }
 
 message TEvTabletStateUnsubscribe {
@@ -302,6 +321,9 @@ message TEvTabletStateUpdate {
     optional uint64 SeqNo = 2;
     optional EState State = 3;
     optional NActorsProto.TActorId UserActorId = 4;
+    // Ready follower announcements are additive.
+    repeated TReadyFollower ReadyFollowers = 5;
+    optional bool Leader = 6;
 }
 
 message TEvMoveData {
