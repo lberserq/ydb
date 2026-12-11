@@ -12,12 +12,12 @@ end
 C->>Q: NextBatch(limit)
 Q-->>C: Выбранные порции остаются в очереди до принятия
 C->>Q: OnRewriteStarted для каждого ID принятой задачи
-Q->>Q: Rewriting
+Q->>Q: WaitingForRewrite
 opt TTL пометил порцию удалённой
 C->>Q: OnPortionRetired(id)
 Q->>Q: WaitingForCleanup
 end
 C->>Q: OnRewriteFinished(id)
-Q->>Q: Вернуть в ReadyToRewrite только из Rewriting
+Q->>Q: Вернуть в ReadyToRewrite только из WaitingForRewrite
 C->>Q: OnPortionErased(id) после cleanup
 Q->>Q: Удалить запись
