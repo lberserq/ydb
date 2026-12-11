@@ -1,17 +1,22 @@
 sequenceDiagram
 participant C as TMoveDataCoordinator
 participant Q as TPortionQueue
-C->>Q: Add(portion, committed)
-Q->>Q: Добавить в список и сохранить итератор по ID
-C->>Q: NextBatch(limit, isInserted)
-loop До min(limit, размер списка) записей
-Q->>Q: Перенести первую запись в конец списка
-opt Запись ещё не подтверждена
-Q->>C: Проверить HasInsertedPortion в TGranuleMeta
-Note over Q: Пока запись в inserted-индексе, пропустить её.<br/>Так продолжается commit или abort записи прошлой генерации.
+C->>Q: Add(portion, inserted)
+alt Запись ещё в inserted-индексе
+Q->>Q: AwaitingWriteResolution
+C->>Q: OnWriteResolved(id) после commit или abort
+Q->>Q: После commit — ReadyToRewrite<br/>При RemoveSnapshot — WaitingForCleanup
+else Порция уже в основном индексе
+Q->>Q: ReadyToRewrite или WaitingForCleanup по RemoveSnapshot
 end
-Q->>Q: Добавить доступную порцию без RemoveSnapshot в батч
+C->>Q: NextBatch(limit)
+Q-->>C: Порции для перезаписи
+opt Actualizer вернул заблокированные ID
+C->>Q: DeferLocked(ids)
+C->>Q: RequeueForRetry(ids) через 5 с
+Q->>Q: Вернуть оставшиеся ID в начало очереди
 end
-Q-->>C: Порции для подбора задач
-C->>Q: Remove(id) при завершении TTL или cleanup
-Q->>Q: Удалить запись по сохранённому итератору
+C->>Q: OnRetired(id) после TTL
+Q->>Q: WaitingForCleanup
+C->>Q: OnErased(id) после cleanup
+Q->>Q: Удалить запись

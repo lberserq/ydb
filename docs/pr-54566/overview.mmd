@@ -5,19 +5,21 @@ participant W as TMoveDataScan
 participant S as TColumnShard
 H->>S: TEvMoveData
 S->>C: AcceptRequest(sender, groups)
-C->>C: Взять первый запрос после загрузки порций
+C->>C: После загрузки порций взять запрос из FIFO
 C->>S: StartMoveDataVacuumFromOwner()
-opt Есть целевые группы и порции для сканирования
+opt Есть порции для проверки
 C->>W: Запустить сканер в отдельном mailbox
 W-->>S: TEvBatch
 S->>C: OnBatch
-C->>S: StartTtlChanges для найденных порций
-S-->>C: OnChangesFinished для TTL и cleanup
+C->>S: StartTtlChanges для целевых порций
+S-->>C: Завершение TTL и cleanup
 end
-Note over C,S: Vacuum завершается независимо от перезаписи.<br/>Перед проверкой GC все порции обработаны,<br/>vacuum завершён, целевых shared-ссылок нет.
-opt Есть ожидающие удаления блобы или уже идёт GC
+C->>C: Дождаться конца сканирования и удаления порций
+C->>C: Проверить shared-ссылки на целевые группы
+opt Есть целевые удаления или уже идёт GC
 S-->>C: OnGCTaskFinished
-C->>C: Сверить оставшиеся ID с очередью удаления
+C->>C: Проверить оставшиеся ID в очереди удаления
 end
+C->>C: Дождаться vacuum и проверить shared-ссылки повторно
 C-->>H: Success отправителю текущего запроса
 C->>C: Взять следующий запрос из FIFO

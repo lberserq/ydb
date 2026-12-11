@@ -9,9 +9,9 @@ A->>T: AddPortion с нулевой задержкой
 alt Достигнут лимит задач
 A->>A: Закончить подбор
 else Порция заблокирована
-A->>A: Перейти к следующей порции
+A->>A: Добавить ID в LockedPortionIds
 end
 end
 A->>T: GetTasks()
-A-->>C: Список TTTLColumnEngineChanges
-Note over C: Непустой список передаётся в StartTtlChanges.
+A-->>C: Tasks и LockedPortionIds
+Note over C: StartTtlChanges запускает задачи.<br/>Для заблокированных ID координатор планирует повтор.
