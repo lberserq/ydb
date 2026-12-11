@@ -2,21 +2,22 @@ sequenceDiagram
 participant C as TMoveDataCoordinator
 participant Q as TPortionQueue
 C->>Q: Add(portion, inserted)
-alt Запись ещё в inserted-индексе
-Q->>Q: AwaitingWriteResolution
-C->>Q: OnWriteResolved(id) после commit или abort
-Q->>Q: После commit — ReadyToRewrite<br/>При RemoveSnapshot — WaitingForCleanup
-else Порция уже в основном индексе
+alt Подготовленная запись
+Q->>Q: WaitingForCommit
+C->>Q: OnPortionAdded(id)
+Q->>Q: ReadyToRewrite или WaitingForCleanup по RemoveSnapshot
+else Основной индекс
 Q->>Q: ReadyToRewrite или WaitingForCleanup по RemoveSnapshot
 end
 C->>Q: NextBatch(limit)
-Q-->>C: Порции для перезаписи
-opt Actualizer вернул заблокированные ID
-C->>Q: DeferLocked(ids)
-C->>Q: RequeueForRetry(ids) через 5 с
-Q->>Q: Вернуть оставшиеся ID в начало очереди
-end
-C->>Q: OnRetired(id) после TTL
+Q-->>C: Выбранные порции остаются в очереди до принятия
+C->>Q: OnRewriteStarted для каждого ID принятой задачи
+Q->>Q: Rewriting
+opt TTL пометил порцию удалённой
+C->>Q: OnPortionRetired(id)
 Q->>Q: WaitingForCleanup
-C->>Q: OnErased(id) после cleanup
+end
+C->>Q: OnRewriteFinished(id)
+Q->>Q: Вернуть в ReadyToRewrite только из Rewriting
+C->>Q: OnPortionErased(id) после cleanup
 Q->>Q: Удалить запись

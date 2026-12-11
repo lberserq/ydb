@@ -4,14 +4,14 @@ participant A as TMoveDataActualizer
 participant T as TTieringProcessContext
 C->>A: BuildTasks для порций из NextBatch
 loop По порциям батча
-A->>A: Сохранить схему и tier порции<br/>и выставить SetForcedMove()
+A->>A: Сохранить схему и tier, выставить SetForcedMove()
 A->>T: AddPortion с нулевой задержкой
 alt Достигнут лимит задач
 A->>A: Закончить подбор
 else Порция заблокирована
-A->>A: Добавить ID в LockedPortionIds
+A->>A: Продолжить со следующей порции
 end
 end
 A->>T: GetTasks()
-A-->>C: Tasks и LockedPortionIds
-Note over C: StartTtlChanges запускает задачи.<br/>Для заблокированных ID координатор планирует повтор.
+A-->>C: Принятые задачи TTTLColumnEngineChanges
+Note over C: Когда скан окончен, задач нет и остались только<br/>кандидаты на перезапись, OnShardWakeup повторяет подбор.

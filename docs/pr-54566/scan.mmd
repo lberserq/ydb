@@ -2,7 +2,7 @@ sequenceDiagram
 participant W as TMoveDataScan
 participant K as Кеш метаданных порций
 participant S as TColumnShard
-Note over W: Снимок ID committed и inserted порций с данными в BlobStorage
+Note over W: Сканер получает адреса и weak_ptr на порции.<br/>Включены подготовленные записи прошлой генерации.
 W->>W: Пропустить истёкшие weak_ptr
 W->>K: AskObjects(MOVE_DATA, addresses)
 Note over W: До 1024 порций в батче, мягкий лимит памяти

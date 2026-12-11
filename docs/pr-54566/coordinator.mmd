@@ -1,26 +1,27 @@
 sequenceDiagram
-participant G as TGranuleMeta
 participant E as TColumnEngineForLogs
 participant C as TMoveDataCoordinator
 participant Q as TPortionQueue
-C->>E: SetOnWriteResolved и SetOnChangesFinished
-opt Завершился commit или abort подготовленной записи
-G->>E: AppendPortion после ExtractInsertedPortion
-G->>E: OnWriteResolved(portionId)
-E->>C: Уведомить подписчика
-C->>Q: OnWriteResolved(portionId)
-Q-->>C: Запустить перезапись, если порция стала доступна
+participant S as TColumnShard
+C->>E: SetOnPortionAdded и SetOnChangesFinished
+E-->>C: OnPortionAdded при разрешении подготовленной записи
+C->>Q: Обновить состояние порции
+opt Есть готовые порции и нет задач в работе
+C->>C: Сохранить taskId и ID принятых порций
+C->>S: StartTtlChanges
 end
-E->>C: OnChangesFinished(changes, ctx)
-alt TTL завершён
-C->>Q: OnRetired для ID из PortionsToRemove
+E-->>C: OnChangesFinished
+alt Yellow-stop
+C->>C: Ответить Hive статусом NotEnoughSpace
+else Работа продолжается
+C->>Q: Учесть удаление после TTL и очистку после cleanup
+C->>C: Снять завершённую задачу из InFlightRewrites
+C->>Q: Вернуть непереписанные порции в очередь
+opt Завершилась последняя задача
 C->>C: TryStartPortionRewrites
-else TTL прерван
-C->>C: Повторить TryStartPortionRewrites
-else Cleanup завершён
-C->>Q: OnErased для ID из PortionsToDrop
 end
-opt Сканирование завершено и очередь пуста
-C->>E: Снять обе подписки
+end
+opt Сканирование окончено, задач и порций не осталось
+C->>E: Снять подписки
 C->>C: Перейти в WaitingForSharedBlobs
 end
