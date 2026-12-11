@@ -7,16 +7,20 @@ C->>E: SetOnPortionAdded и SetOnChangesFinished
 E-->>C: OnPortionAdded при разрешении подготовленной записи
 C->>Q: Обновить состояние порции
 opt Есть готовые порции и нет задач в работе
-C->>C: Сохранить taskId и ID принятых порций
+C->>C: Сохранить taskId в InFlightRewrites
 C->>S: StartTtlChanges
 end
 E-->>C: OnChangesFinished
+Note over C: Обрабатываются только TTL и cleanup.
 alt Yellow-stop
 C->>C: Ответить Hive статусом NotEnoughSpace
 else Работа продолжается
-C->>Q: Учесть удаление после TTL и очистку после cleanup
-C->>C: Снять завершённую задачу из InFlightRewrites
-C->>Q: Вернуть непереписанные порции в очередь
+C->>C: Для TTL проверить и снять taskId из InFlightRewrites
+alt Прервана своя перезапись
+C->>Q: OnRewriteAborted для входных порций задачи
+else Успешный TTL или cleanup
+C->>Q: OnPortionRetired или OnPortionErased
+end
 opt Завершилась последняя задача
 C->>C: TryStartPortionRewrites
 end
