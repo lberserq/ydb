@@ -6,6 +6,7 @@ participant S as TColumnShard
 C->>E: SetOnPortionAdded и SetOnChangesFinished
 E-->>C: OnPortionAdded при разрешении подготовленной записи
 C->>Q: Обновить состояние порции
+S->>C: OnBatch или OnShardWakeup при остановке обработки
 opt Есть готовые порции и нет задач в работе
 C->>C: Сохранить taskId в InFlightRewrites
 C->>S: StartTtlChanges
@@ -21,7 +22,7 @@ C->>Q: OnRewriteAborted для входных порций задачи
 else Успешный TTL или cleanup
 C->>Q: OnPortionRetired или OnPortionErased
 end
-opt Завершилась последняя задача
+opt Завершилась последняя задача этой перезаписи
 C->>C: TryStartPortionRewrites
 end
 end
