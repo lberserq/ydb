@@ -554,6 +554,7 @@ message TFeatureFlags {
     // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
     // When disabled, a missing root is created on Linux; on other platforms the root must always exist.
     optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
-    // Tablets report their memory through Local to the memory controller and get a zone and a share back
+    // Enables executor owner-memory reports and feedback callbacks.
+    // Integration with the memory controller also requires a tablet memory host in Local.
     optional bool EnableTabletMemoryHost = 430 [default = false];
 }
