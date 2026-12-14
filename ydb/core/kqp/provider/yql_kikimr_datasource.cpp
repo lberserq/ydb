@@ -34,6 +34,21 @@
 
 namespace NYql {
 
+bool ValidateExternalTablePgCompatibility(const TKikimrTableMetadata& metadata, bool disablePgCompatibility, TExprContext& ctx, TPositionHandle pos) {
+    if (disablePgCompatibility) {
+        for (const auto& [name, column] : metadata.Columns) {
+            if (column.TypeInfo.GetTypeId() == NKikimr::NScheme::NTypeIds::Pg) {
+                ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_UNSUPPORTED,
+                    TStringBuilder() << "PostgreSQL compatibility is disabled for external table '" << metadata.Name
+                        << "' because its schema contains PostgreSQL column '" << name << "' of type '" << column.Type
+                        << "' (DisablePgCompatibility feature flag is on)"));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 TExprNode::TPtr BuildExternalTableSettings(TPositionHandle pos, TExprContext& ctx, const TMap<TString, NYql::TKikimrColumnMetadata>& columns, const NKikimr::NExternalSource::IExternalSource::TPtr& source, const TString& content) {
     TExprNode::TListType items;
     items.emplace_back(BuildSchemaFromMetadata(pos, ctx, columns));
@@ -103,7 +118,8 @@ TExprNode::TPtr BuildChecksum(const TExprNode::TPtr& input, TStringBuf algorithm
     return ctx.NewCallable(pos, "Map", {aggregate, project});
 }
 
-TExprNode::TPtr RewriteChecksumTable(const TExprNode::TPtr& input, TTypeAnnotationContext& types, TExprContext& ctx) {
+TExprNode::TPtr RewriteChecksumTable(
+    const TExprNode::TPtr& input, TKikimrSessionContext& session, TTypeAnnotationContext& types, TExprContext& ctx) {
     if (!EnsureArgsCount(*input, 4, ctx) || !EnsureTuple(*input->Child(3), ctx)) {
         return nullptr;
     }
@@ -116,12 +132,45 @@ TExprNode::TPtr RewriteChecksumTable(const TExprNode::TPtr& input, TTypeAnnotati
         }
         algorithm = option->Child(1)->Content();
     }
-    try {
-        NDigest::ParseAlgorithm(algorithm);
-    } catch (const yexception&) {
+    if (!NDigest::TryParseAlgorithm(algorithm)) {
         ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
             << "Unsupported CHECKSUM TABLE algorithm: " << algorithm));
         return nullptr;
+    }
+
+    const auto publishOption = GetSetting(*settings, "publishtochangefeeds");
+    if (publishOption) {
+        if (!EnsureTupleSize(*publishOption, 2, ctx) || !EnsureTupleMinSize(*publishOption->Child(1), 1, ctx)) {
+            return nullptr;
+        }
+        for (const auto& name : publishOption->Child(1)->Children()) {
+            if (!EnsureAtom(*name, ctx)) {
+                return nullptr;
+            }
+        }
+        settings = RemoveSetting(*settings, "publishtochangefeeds", ctx);
+        if (!session.Query().PreparingQuery) {
+            ctx.AddError(TIssue(ctx.GetPosition(pos), "Checksum publication requires a prepared execution plan"));
+            return nullptr;
+        }
+        auto& physical = *session.Query().PreparingQuery->MutablePhysicalQuery();
+        if (physical.TransactionsSize()) {
+            ctx.AddError(TIssue(ctx.GetPosition(pos), "Checksum publication must be a standalone statement"));
+            return nullptr;
+        }
+        TKikimrKey key(ctx);
+        if (!key.Extract(*input->Child(2))) {
+            return nullptr;
+        }
+        const auto path = key.GetTablePath();
+        auto* tx = physical.AddTransactions();
+        tx->SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
+        auto* publication = tx->MutableSchemeOperation()->MutablePublishChecksum();
+        publication->SetTable(session.Tables().GetTempTablePath(path).value_or(path));
+        publication->SetAlgorithm(TString(algorithm));
+        for (const auto& name : publishOption->Child(1)->Children()) {
+            publication->AddChangefeeds(TString(name->Content()));
+        }
     }
 
     auto prefixes = ctx.NewList(pos, {});
@@ -161,7 +210,7 @@ public:
 
     TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
         if (input->IsCallable(TKiChecksumTable::CallableName())) {
-            output = RewriteChecksumTable(input, Types, ctx);
+            output = RewriteChecksumTable(input, *SessionCtx, Types, ctx);
             return output ? TStatus::Repeat : TStatus::Error;
         }
         return TKiSourceVisitorTransformer::DoTransform(input, output, ctx);
@@ -190,7 +239,7 @@ private:
         return HandleKey(cluster, key, sysViewRewritten);
     }
 
-    TStatus HandleRead(TExprBase node, TExprContext& ctx) override {
+    TStatus HandleRead(TExprBase node, TExprNode::TPtr& output, TExprContext& ctx) override {
         bool sysViewRewritten = false;
         if (auto maybeRead = node.Maybe<TCoRead>()) {
             auto read = maybeRead.Cast();
@@ -208,6 +257,11 @@ private:
         TKikimrKey key(ctx);
         if (!key.Extract(*node.Ref().Child(2))) {
             return TStatus::Error;
+        }
+
+        if (auto rewritten = TryRewriteShowCreateAtIntent(node.Ref(), key, sysViewRewritten, *SessionCtx, ctx)) {
+            output = std::move(rewritten);
+            return TStatus::Repeat;
         }
 
         return HandleKey(cluster, key, sysViewRewritten);
@@ -670,7 +724,6 @@ private:
 
         NKqpProto::TDqSourceKikimrLookupSource source;
         source.SetPath(path);
-        source.SetToken(SessionCtx->GetUserToken() ? SessionCtx->GetUserToken()->SerializeAsString() : "");
         source.SetDatabase(SessionCtx->GetDatabase());
 
         // preserve source description for read actor
@@ -987,6 +1040,10 @@ public:
                             << "Unknown source type for external table \"" << tablePath << "\""));
                         return nullptr;
                     }
+                    if (!ValidateExternalTablePgCompatibility(*tableDesc.Metadata,
+                            SessionCtx->Config().FeatureFlags.GetDisablePgCompatibility(), ctx, read->Child(2)->Pos())) {
+                        return nullptr;
+                    }
                     const auto& source = ExternalSourceFactory->GetOrCreate(*databaseType);
                     ctx.Step.Repeat(TExprStep::DiscoveryIO)
                             .Repeat(TExprStep::Epochs)
@@ -1180,7 +1237,7 @@ IGraphTransformer::TStatus TKiSourceVisitorTransformer::DoTransform(TExprNode::T
     }
 
     if (input->IsCallable(ReadName)) {
-        return HandleRead(TExprBase(input), ctx);
+        return HandleRead(TExprBase(input), output, ctx);
     }
 
     if (input->IsCallable(ConfigureName)) {

@@ -7,7 +7,7 @@
 #include <ydb/core/blobstorage/dsproxy/dsproxy_patch.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
-#include <ydb/core/util/stlog.h>
+
 #include <ydb/core/base/blobstorage_common.h>
 
 #include <algorithm>
@@ -20,10 +20,10 @@ Y_UNIT_TEST_SUITE(TVPatchMirror3dcQuorumTest) {
     Y_UNIT_TEST(UsesTopologyAwareQuorum) {
         const TBlobStorageGroupInfo info(TErasureType::ErasureMirror3dc, 1, 3, 3);
 
-        UNIT_ASSERT(NVPatch::HasMirror3dcQuorum(info, 0b000000111)); // 1+1+1
-        UNIT_ASSERT(NVPatch::HasMirror3dcQuorum(info, 0b000011011)); // 2+2
-        UNIT_ASSERT(!NVPatch::HasMirror3dcQuorum(info, 0b000001011)); // 2+1
-        UNIT_ASSERT(!NVPatch::HasMirror3dcQuorum(info, 0b001001001)); // one realm only
+        UNIT_ASSERT(NVPatch::HasQuorum(info, 0, 0b000000111)); // 1+1+1
+        UNIT_ASSERT(NVPatch::HasQuorum(info, 0, 0b000011011)); // 2+2
+        UNIT_ASSERT(!NVPatch::HasQuorum(info, 0, 0b000001011)); // 2+1
+        UNIT_ASSERT(!NVPatch::HasQuorum(info, 0, 0b001001001)); // one realm only
     }
 
     Y_UNIT_TEST(PrefersOneReplicaFromEachRealm) {
@@ -32,17 +32,17 @@ Y_UNIT_TEST_SUITE(TVPatchMirror3dcQuorumTest) {
         // Realm 0: bits 0, 3; realm 1: bits 1, 4; realm 2: bit 2.
         constexpr ui32 available = 0b000011111; // 2+2+1
         constexpr ui32 expected = 0b000011100; // bits 2, 3, 4: 1+1+1
-        UNIT_ASSERT_VALUES_EQUAL(NVPatch::SelectMirror3dcQuorum(info, available), expected);
+        UNIT_ASSERT_VALUES_EQUAL(NVPatch::SelectMirror3dcQuorum(info, 0, available), expected);
     }
 
     Y_UNIT_TEST(FallsBackToTwoByTwo) {
         const TBlobStorageGroupInfo info(TErasureType::ErasureMirror3dc, 1, 3, 3);
 
         UNIT_ASSERT_VALUES_EQUAL(
-            NVPatch::SelectMirror3dcQuorum(info, 0b000011011),
+            NVPatch::SelectMirror3dcQuorum(info, 0, 0b000011011),
             0b000011011); // 2+2 available
         UNIT_ASSERT_VALUES_EQUAL(
-            NVPatch::SelectMirror3dcQuorum(info, 0b000001011),
+            NVPatch::SelectMirror3dcQuorum(info, 0, 0b000001011),
             0); // only 2+1 available
     }
 }
@@ -71,6 +71,7 @@ struct TTestArgs {
     TBlobStorageGroupType GType;
     ui32 MaskForCookieBruteForcing;
 
+    bool EnableVPatchForTesting = false;
     ui32 StatusFlags = 1;
     float ApproximateFreeSpaceShare = 0.1;
     TVector<TVector<ui64>> PartPlacement;
@@ -82,6 +83,7 @@ struct TTestArgs {
         }
         switch (GType.GetErasure()) {
         case TErasureType::Erasure4Plus2Block:
+        case TErasureType::Erasure8Plus2Block:
             for (ui64 idx = 0; idx < GType.TotalPartCount(); ++idx) {
                 PartPlacement[idx].push_back(idx + 1);
             }
@@ -616,7 +618,7 @@ void RunMovedPatchTest(TTestBasicRuntime &runtime, const TTestArgs &args, EMoved
     TDSProxyEnv env;
     env.Configure(runtime, args.GType, args.CurrentGroupId, 0, TBlobStorageGroupInfo::EEM_NONE);
     TEvBlobStorage::TEvPatch::TPtr patch = CreatePatch(runtime, env, args);
-    std::unique_ptr<IActor> patchActor = env.CreatePatchRequestActor(patch, true);
+    std::unique_ptr<IActor> patchActor = env.CreatePatchRequestActor(patch, true, args.EnableVPatchForTesting);
     runtime.Register(patchActor.release(), 0, 0, TMailboxType::Simple, 0, env.FakeProxyActorId);
     ConductMovedPatch(runtime, env, args, movedCase);
 }
@@ -759,7 +761,7 @@ public:
         ConductFallbackPatch(Runtime, Args);
     }
 
-    void CheckNaiveFallback(bool enableVPatchForTesting) {
+    void CheckNonNormalPatch(bool enableVPatchForTesting) {
         auto patch = CreatePatch(Runtime, Env, Args);
         auto patchActor = Env.CreatePatchRequestActor(patch, true, enableVPatchForTesting);
         PatchActorId = Runtime.Register(patchActor.release(), 0, 0, TMailboxType::Simple, 0, Env.FakeProxyActorId);
@@ -769,7 +771,7 @@ public:
 };
 
 Y_UNIT_TEST_SUITE(TVPatchMirror3dcActorTest) {
-    Y_UNIT_TEST(NonNormalRealmsUseNaiveFallback) {
+    Y_UNIT_TEST(NonNormalRealmsRespectWritePolicy) {
         for (int value = NKikimrBlobStorage::TGroupState::EState_MIN; value <= NKikimrBlobStorage::TGroupState::EState_MAX; ++value) {
             const auto state = static_cast<EMirror3dcGroupState>(value);
             if (state == NKikimrBlobStorage::TGroupState::NORMAL) {
@@ -780,7 +782,7 @@ Y_UNIT_TEST_SUITE(TVPatchMirror3dcActorTest) {
                 // Exercise both VPatch and VMovedPatch entry paths.
                 for (const bool enableVPatchForTesting : {false, true}) {
                     TMirror3dcVPatchActorTest test({realms.begin(), realms.end()}, state);
-                    test.CheckNaiveFallback(enableVPatchForTesting);
+                    test.CheckNonNormalPatch(enableVPatchForTesting);
                 }
             } while (std::next_permutation(realms.begin(), realms.end()));
         }
@@ -833,10 +835,11 @@ Y_UNIT_TEST_SUITE(TDSProxyPatchTest) {
 template <typename ECase>
 void RunGeneralTest(void(*runner)(TTestBasicRuntime &runtime, const TTestArgs &args, ECase testCase),
         TErasureType::TErasureType::EErasureSpecies erasure,
-        ECase testCase)
+        ECase testCase, bool enableVPatchForTesting = false)
 {
     TTestArgs args;
     args.MakeDefault(erasure, true);
+    args.EnableVPatchForTesting = enableVPatchForTesting;
     TTestBasicRuntime runtime(1, false);
     SetLogPriorities(runtime);
     SetupRuntime(runtime);
@@ -888,6 +891,11 @@ void RunGeneralTest(void(*runner)(TTestBasicRuntime &runtime, const TTestArgs &a
 
     Y_UNIT_TEST_PATCH_PACK(ErasureNone)
     Y_UNIT_TEST_PATCH_PACK(Erasure4Plus2Block)
+    Y_UNIT_TEST_PATCH_PACK(Erasure8Plus2Block)
+
+    Y_UNIT_TEST(MovedFallbackBlock82WithFastPathEnabled) {
+        RunGeneralTest(RunMovedPatchTest, TErasureType::Erasure8Plus2Block, EMovedPatchCase::Ok, true);
+    }
     Y_UNIT_TEST_PATCH_PACK(ErasureMirror3dc)
 
 }

@@ -97,7 +97,7 @@ Y_UNIT_TEST(AutoFallbackPreservesMode) {
 
     NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
         PRAGMA YqlSelect = 'auto';
-        SELECT AggList(key)
+        SELECT MaxBy(key, key)
         FROM (SELECT Interval64('P1D') AS key);
         SELECT 1;
     )sql", settings);
@@ -106,6 +106,23 @@ Y_UNIT_TEST(AutoFallbackPreservesMode) {
     TWordCountHive stat = {{TString("YqlSelect"), 0}};
     VerifyProgram(res, stat);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+}
+
+Y_UNIT_TEST(AutoFallbackForDistinctWindowAggregation) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    settings.Flags.insert("DistinctOverWindow");
+
+    auto result = SqlToYqlWithSettings(R"sql(
+        PRAGMA YqlSelect = 'auto';
+        SELECT Aggregate_List(DISTINCT value) OVER () AS values
+        FROM (VALUES (1), (1), (2)) AS t(value);
+    )sql", settings);
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+    TWordCountHive stat = {{TString("YqlAggWin"), 0}};
+    VerifyProgram(result, stat);
+    UNIT_ASSERT_VALUES_EQUAL(stat["YqlAggWin"], 0);
 }
 
 Y_UNIT_TEST(AutoFallbackPreservesHints) {
@@ -139,7 +156,6 @@ Y_UNIT_TEST(WindowUnsupportedExpressions) {
     for (const TString query : {
              "SELECT ROW_NUMBER() OVER (ORDER BY random(TableRow())) FROM AS_TABLE([<|key: 1|>]);",
              "SELECT ROW_NUMBER() OVER w FROM AS_TABLE([<|key: 1|>]) WINDOW w AS (PARTITION BY random(TableRow()));",
-             "SELECT ROW_NUMBER() OVER (ROWS CAST(1 IN COMPACT (1, 2) AS Int32) PRECEDING) FROM AS_TABLE([<|key: 1|>]);",
              "SELECT SessionStart() OVER w FROM AS_TABLE([<|ts: 1|>]) WINDOW w AS (PARTITION BY SessionWindow(ts, 10));",
              "SELECT ROW_NUMBER() OVER w FROM AS_TABLE([<|ts: 1|>]) WINDOW w AS (PARTITION BY SessionWindow(ts, 10));",
          }) {
@@ -157,6 +173,33 @@ Y_UNIT_TEST(WindowUnsupportedExpressions) {
         UNIT_ASSERT_C(!forced.IsOk(), query);
         UNIT_ASSERT_STRING_CONTAINS(Err2Str(forced), "YqlSelect unsupported");
     }
+}
+
+Y_UNIT_TEST(CompactMembershipSettings) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+    for (const TString query : {
+            "SELECT key IN COMPACT (1, 2) FROM plato.Input;",
+             "SELECT ROW_NUMBER() OVER (ROWS CAST(1 IN COMPACT (1, 2) AS Int32) PRECEDING) FROM AS_TABLE([<|key: 1|>]);",
+            "SELECT key NOT IN COMPACT (SELECT key FROM plato.Other) FROM plato.Input;"}) {
+        const auto result = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+        TWordCountHive stat = {"YqlSelect", "isCompact"};
+        VerifyProgram(result, stat);
+        UNIT_ASSERT_GT(stat["YqlSelect"], 0);
+        UNIT_ASSERT_VALUES_EQUAL(stat["isCompact"], 1);
+    }
+}
+
+Y_UNIT_TEST(UsingJoinRemainsUnsupportedInYqlSelect) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+    const auto result = SqlToYqlWithSettings(
+        "SELECT key FROM plato.Left AS l FULL JOIN plato.Right AS r USING(key);", settings);
+    UNIT_ASSERT(!result.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "YqlSelect unsupported");
 }
 
 Y_UNIT_TEST(Minimal) {
@@ -988,17 +1031,6 @@ Y_UNIT_TEST(ExistsSubqueryWhere) {
     };
     VerifyProgram(res, stat);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 4);
-}
-
-Y_UNIT_TEST(GroupByUnsupportsTwoArg) {
-    NSQLTranslation::TTranslationSettings settings;
-    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
-
-    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
-        PRAGMA YqlSelect = 'force';
-        SELECT AggList(a) FROM (VALUES (1)) AS x(a);
-    )sql", settings);
-    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "YqlSelect unsupported: Aggregation 'AggList'");
 }
 
 Y_UNIT_TEST(GroupByCountImplicit) {
@@ -2629,7 +2661,7 @@ Y_UNIT_TEST(FromAsTableImmediateCluster) {
     UNIT_ASSERT(!res.IsOk());
     UNIT_ASSERT_STRING_CONTAINS(
         Err2Str(res),
-        ":2:32: Error: Cluster shouldn't be specified for AS_TABLE source");
+        ":2:26: Error: Cluster shouldn't be specified for AS_TABLE source");
 }
 
 Y_UNIT_TEST(FromConcatUnknownCluster) {

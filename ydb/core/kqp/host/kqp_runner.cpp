@@ -1,9 +1,13 @@
 #include "kqp_host_impl.h"
+
+#include <ydb/core/kqp/opt/rbo/kqp_native_query.h>
+
+#include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace_transformer.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 
 #include <ydb/core/kqp/common/kqp_yql.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/opt/kqp_column_statistics_requester.h>
 #include <ydb/core/kqp/opt/kqp_constant_folding_transformer.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
@@ -17,6 +21,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_transformer.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/query_compiler/kqp_query_compiler.h>
+#include <ydb/core/kqp/query_compiler/remote_embedder/secrets.h>
 #include <ydb/library/yql/providers/dq/common/yql_dq_settings.h>
 #include <ydb/library/yql/providers/dq/opt/dqs_opt.h>
 
@@ -98,10 +103,13 @@ public:
 
         if (!TransformerFinished) {
             TransformerFinished = true;
+            if (Config->FeatureFlags.GetDisablePgCompatibility() && !ValidateOptimizedKqpPgTypes(input, ctx)) {
+                return TStatus::Error;
+            }
             auto& preparedQuery = *TransformCtx.QueryCtx->PreparingQuery;
             TKqpPhysicalQuery physicalQuery(input);
 
-            YQL_ENSURE(TransformCtx.DataQueryBlocks);
+            YQL_ENSURE(TransformCtx.NativeQuery || TransformCtx.DataQueryBlocks);
             auto compiler = CreateKqpQueryCompiler(Cluster, Database, FuncRegistry, TypesCtx, OptimizeCtx, Config);
             if (!ctx.IssueManager.GetIssues().Empty()) {
                 bool errorFound = false;
@@ -126,7 +134,13 @@ public:
                 }
             }
 
-            auto ret = compiler->CompilePhysicalQuery(physicalQuery, *TransformCtx.DataQueryBlocks, *preparedQuery.MutablePhysicalQuery(), ctx);
+            if (!ValidateRemoteEmbedderSecretNames(physicalQuery.Ptr(), ctx)) {
+                return TStatus::Error;
+            }
+
+            auto ret = TransformCtx.NativeQuery
+                ? compiler->CompilePhysicalQuery(physicalQuery, TransformCtx.NativeQuery->Execution, *preparedQuery.MutablePhysicalQuery(), ctx)
+                : compiler->CompilePhysicalQuery(physicalQuery, *TransformCtx.DataQueryBlocks, *preparedQuery.MutablePhysicalQuery(), ctx);
             if (!ret) {
                 ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Failed to compile physical query."));
                 return TStatus::Error;
@@ -251,7 +265,44 @@ public:
 
         const auto dataQueryBlocks = TKiDataQueryBlocks(query);
 
-        if (IsOlapQuery(dataQueryBlocks)) {
+        ConfigureBlockEngine(IsOlapQuery(dataQueryBlocks));
+
+        return PrepareQueryInternal(cluster, dataQueryBlocks, ctx, settings);
+    }
+
+    TIntrusivePtr<TAsyncQueryResult> PrepareNativeQuery(std::shared_ptr<TNativeQuery> query, TExprContext& ctx) override {
+        YQL_ENSURE(TransformCtx->QueryCtx->PrepareOnly && Config->GetEnableNewRBO());
+        if (TransformCtx->QueryCtx->Type == EKikimrQueryType::Scan && query->Results.size() != 1) {
+            ctx.AddError(YqlIssue(TPosition(), TIssuesIds::KIKIMR_PRECONDITION_FAILED,
+                "Scan query should have a single result set."));
+            return MakeKikimrResultHolder(ResultFromErrors<IKqpHost::TQueryResult>(ctx.IssueManager.GetIssues()));
+        }
+        const bool isOlap = std::any_of(query->Execution.TableOperations.begin(), query->Execution.TableOperations.end(),
+            [this](const auto& op) { return SessionCtx->Tables().ExistingTable(Cluster, op.GetTable()).Metadata->IsOlap(); });
+        if (TransformCtx->QueryCtx->Type == EKikimrQueryType::Query) { ConfigureBlockEngine(isOlap); }
+        const auto resultRoots = static_cast<size_t>(std::count_if(query->Roots.begin(), query->Roots.end(),
+            [](const auto& root) { return !root->PlanProps.WithEffects || root->PlanProps.WithReturning; }));
+        YQL_ENSURE(query->Results.size() == resultRoots);
+        if (TransformCtx->QueryCtx->Type == EKikimrQueryType::Dml) {
+            for (size_t i = 0; i < query->Results.size(); ++i) {
+                auto& result = *TransformCtx->QueryCtx->PreparingQuery->AddResults();
+                result.SetKqlIndex(0);
+                result.SetResultIndex(i);
+                result.SetRowsLimit(query->Results[i].RowsLimit);
+                for (const auto& column : query->Results[i].ColumnHints) { *result.AddColumnHints() = column; }
+            }
+        }
+        TransformCtx->Reset();
+        TransformCtx->NativeQuery = std::move(query);
+        BuildQueryCtx->Reset();
+        CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry);
+        NewRBOTransformer->Rewind();
+        return MakeIntrusive<TPrepareQueryAsyncResult>(ctx.NewWorld(TPositionHandle()), *NewRBOTransformer, ctx, *TransformCtx);
+    }
+
+private:
+    void ConfigureBlockEngine(bool isOlap) {
+        if (isOlap) {
             if (TransformCtx->Config->DisableBlockExecution.Get().GetOrElse(false)) {
                 TypesCtx.BlockEngineMode = NYql::EBlockEngineMode::Disable;
             } else {
@@ -268,11 +319,8 @@ public:
                 }
             }
         }
-
-        return PrepareQueryInternal(cluster, dataQueryBlocks, ctx, settings);
     }
 
-private:
     bool IsOlapQuery(const TKiDataQueryBlocks& dataQueryBlocks) {
         if (dataQueryBlocks.ArgCount() != 1) {
             return false;
@@ -318,6 +366,11 @@ private:
                     result.SetRowsLimit(FromString<ui64>(block.Results().Item(i).RowsLimit()));
                 }
             }
+        }
+
+        const auto& physical = queryCtx->PreparingQuery->GetPhysicalQuery();
+        if (physical.TransactionsSize() && physical.GetTransactions(0).GetSchemeOperation().HasPublishChecksum()) {
+            return MakeKikimrResultHolder(PrepareChecksumPublication(*SessionCtx, cluster, dataQueryBlocks, ctx));
         }
 
         const bool sysColumnsEnabled = TransformCtx->Config->SystemColumnsEnabled();
@@ -375,7 +428,7 @@ private:
 
         sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config));
 
-        auto physicalOptimizePipeline = TTransformationPipeline(typesCtx)
+        auto physicalOptimizePipeline = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
             .AddServiceTransformers()
             .Add(Log("PhysicalOptimize"), "LogPhysicalOptimize")
             .AddPreTypeAnnotation()
@@ -405,7 +458,7 @@ private:
             .Add(CreateKqpCheckPhysicalQueryTransformer(OptimizeCtx), "CheckKqlPhysicalQuery")
             .Build(false));
 
-        auto physicalBuildTxsTransformer = CreateKqpQueryBlocksTransformer(TTransformationPipeline(typesCtx)
+        auto physicalBuildTxsTransformer = CreateKqpQueryBlocksTransformer(TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
             .AddServiceTransformers()
             .Add(Log("PhysicalBuildTxs"), "LogPhysicalBuildTxs")
             .AddTypeAnnotationTransformer()
@@ -419,7 +472,7 @@ private:
                 "BuildPhysicalTxs")
             .Build(false));
 
-        auto physicalBuildQueryTransformer = TTransformationPipeline(typesCtx)
+        auto physicalBuildQueryTransformer = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
             .AddServiceTransformers()
             .Add(Log("PhysicalBuildQuery"), "LogPhysicalBuildQuery")
             .AddTypeAnnotationTransformer()
@@ -429,7 +482,7 @@ private:
             .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
             .Build(false);
 
-        auto physicalPeepholeTransformer = TTransformationPipeline(typesCtx)
+        auto physicalPeepholeTransformer = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
             .AddServiceTransformers()
             .Add(Log("PhysicalPeephole"), "LogPhysicalPeephole")
             .AddTypeAnnotationTransformer()
@@ -477,7 +530,7 @@ private:
             auto newRBOPreparedExplainTransformer = traced(CreateKqpRBOExplainPreparedTransformer(
                 Gateway, Cluster, TransformCtx, &funcRegistry, *typesCtx, OptimizeCtx), "Build explain plan");
 
-            auto rboKqpTypeAnnTransformer = TTransformationPipeline(typesCtx)
+            auto rboKqpTypeAnnTransformer = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
                 .Add(TAutoPtr<IGraphTransformer>(new TRboGcTransformer()), "GC")
                 .Add(Log("RBOTypeAnnotator"), "LogRBOTypeAnnotator")
                 .AddTypeAnnotationTransformer()
@@ -492,11 +545,16 @@ private:
             //    .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
             //    .Build(false);
 
-            auto newRBOPhysicalOptimizeTransformer = TTransformationPipeline(typesCtx)
+            auto rboTransformer = CreateKqpNewRBOTransformer(OptimizeCtx, *typesCtx, std::move(rboKqpTypeAnnTransformer),
+                SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx);
+            auto rewriteSelect = CreateKqpRewriteSelectTransformer(OptimizeCtx, *typesCtx, *rboTransformer);
+            auto nativePipeline = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
                 .AddServiceTransformers()
                 .Add(Log("NewRBOPhysicalOptimize"), "LogNewRBOPhysicalOptimize")
                 .Add(CreateCompileTraceBegin(getTrace, TCompileTraceLevels::Phase, "Optimize query",
-                    &optimization, newRbo), "TraceBeginOptimizeQuery")
+                    &optimization, newRbo), "TraceBeginOptimizeQuery");
+            if (!TransformCtx->NativeQuery) {
+                nativePipeline
                 .Add(CreateCompileTraceBegin(getTrace, TCompileTraceLevels::Step, "Annotate KQL query",
                     &passes), "TraceBeginAnnotateKqlQuery")
                 .AddPreTypeAnnotation()
@@ -509,10 +567,11 @@ private:
                     "TraceEndAnnotateKqlQuery")
                 //.AddCommonOptimization()
 
-                .Add(traced(CreateKqpRewriteSelectTransformer(OptimizeCtx, *typesCtx), "Rewrite select",
-                    TCompileTraceLevels::Step), "RewriteSelect")
-                .Add(traced(CreateKqpNewRBOTransformer(OptimizeCtx, *typesCtx, std::move(rboKqpTypeAnnTransformer),
-                    SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx),
+                .Add(traced(std::move(rewriteSelect), "Restore snapshot or rewrite select",
+                    TCompileTraceLevels::Step), "RewriteSelect");
+            }
+            auto newRBOPhysicalOptimizeTransformer = nativePipeline
+                .Add(traced(TAutoPtr<IGraphTransformer>(rboTransformer.Release()),
                     "Run new RBO", TCompileTraceLevels::Step), "NewRBOTransformer")
                 .Add(CreateKqpRBOCleanupTransformer(*typesCtx), "RBOCleanupTransformer")
                 .Add(CreateCompileTraceEnd(getTrace, "Optimize query", &optimization),
