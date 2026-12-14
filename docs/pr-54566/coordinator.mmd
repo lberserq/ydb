@@ -28,5 +28,10 @@ end
 end
 opt Сканирование окончено, задач и порций не осталось
 C->>E: Снять подписки
-C->>C: Перейти в WaitingForSharedBlobs
+C->>C: CheckPendingBlobDeletes
+alt Есть целевые удаления или уже идёт GC
+C->>C: WaitingForGC
+else Удалений ждать не требуется
+C->>C: WaitingForLocalDbVacuum
+end
 end
